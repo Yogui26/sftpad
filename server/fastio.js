@@ -57,13 +57,14 @@ async function* orderedChunks(readAt, start, end, { chunk = CHUNK, concurrency =
 }
 
 // Distant → fichier local (écritures séquentielles : jamais de « trous », la reprise est exacte).
-async function download(ch, remotePath, localPath, { start = 0, size, onProgress }) {
+async function download(ch, remotePath, localPath, { start = 0, size, onProgress, onOpen }) {
   const fsp = require('fs').promises;
   const handle = await p((cb) => ch.open(remotePath, 'r', cb));
   const fd = await fsp.open(localPath, start > 0 ? 'r+' : 'w');
   let pos = start;
   try {
     if (start > 0) await fd.truncate(start);
+    onOpen && onOpen();
     // Regroupe les morceaux de 32 Kio en écritures de ~1 Mio (beaucoup moins d'appels système).
     let pending = [];
     let pendingLen = 0;
@@ -92,14 +93,18 @@ async function download(ch, remotePath, localPath, { start = 0, size, onProgress
 
 // Fichier local → distant (écritures distantes parallèles, fenêtre bornée).
 // En cas de coupure, seuls les WINDOW derniers octets peuvent être incomplets : la reprise recule d'autant.
-async function upload(ch, localPath, remotePath, { start = 0, size, onProgress }) {
+async function upload(ch, localPath, remotePath, { start = 0, size, onProgress, onOpen }) {
   const fsp = require('fs').promises;
+  // Sur un canal fermé, ssh2 ne répond plus jamais : sans ce repère, la fermeture finale attendrait sans fin.
+  const gone = new Promise((r) => ch.once('close', r));
   const fd = await fsp.open(localPath, 'r');
-  const handle = await p((cb) => ch.open(remotePath, start > 0 ? 'r+' : 'w', cb));
+  const handle = await p((cb) => ch.open(remotePath, start > 0 ? 'r+' : 'w', cb))
+    .catch(async (e) => { await fd.close().catch(() => {}); throw e; });
   const inflight = new Set();
   let failed = null;
   let done = start;
   try {
+    onOpen && onOpen();
     let pos = start;
     const BLOCK = 1024 * 1024; // lecture locale par blocs de 1 Mio, découpés en requêtes SFTP de 32 Kio
     while (pos < size) {
@@ -127,7 +132,7 @@ async function upload(ch, localPath, remotePath, { start = 0, size, onProgress }
     if (start > 0) await p((cb) => ch.fsetstat(handle, { size }, cb)).catch(() => {});
   } finally {
     await fd.close().catch(() => {});
-    await new Promise((r) => ch.close(handle, () => r()));
+    await Promise.race([gone, new Promise((r) => ch.close(handle, () => r()))]);
   }
 }
 

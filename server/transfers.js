@@ -139,7 +139,6 @@ class TransferQueue {
       j.status = 'queued';
       j.error = null;
       j.attempts = 0;
-      if (j.onExists !== 'skip') j.onExists = 'resume';
       this.changed(j);
     }
     this.flushUpdates();
@@ -219,7 +218,6 @@ class TransferQueue {
       if (transient && job.attempts < MAX_ATTEMPTS) {
         job.status = 'queued';
         job.error = tr('Nouvel essai ({n}/{max}) : {error}', { n: job.attempts, max: MAX_ATTEMPTS - 1, error: e.message });
-        if (job.onExists !== 'skip') job.onExists = 'resume';
         job.retryAt = Date.now() + 3000 * job.attempts;
         setTimeout(() => this.pump(), 3000 * job.attempts + 50);
       } else {
@@ -253,10 +251,18 @@ class TransferQueue {
   }
 
   // Décide quoi faire si la destination existe. Retourne { action: 'write'|'skip', start, dst }.
+  // Tant que ce transfert n'a rien écrit, un nouvel essai réapplique le choix de l'utilisateur (onExists).
+  // Dès qu'il a commencé (job.writing), le fichier présent est le nôtre : on le complète.
   decide(job, srcSize, srcMtime, dstStat, existsName) {
+    const src = `${srcSize}:${srcMtime}`;
+    const ours = job.writing === src; // faux si la source a changé depuis : on repart alors de zéro
+    const restart = !!job.writing && !ours;
     if (!dstStat) return { action: 'write', start: 0 };
     if (dstStat.isDirectory && dstStat.isDirectory()) throw new localfs.HttpError(409, tr('Un dossier porte déjà ce nom à la destination'));
     const dSize = dstStat.size;
+    if (ours) return { action: 'write', start: dSize <= srcSize ? dSize : 0 };
+    // Fichier vidé par une ouverture dont la réponse s'est perdue : c'est aussi le nôtre.
+    if (restart || (job.opening && dSize === 0)) return { action: 'write', start: 0 };
     const dMtime = dstStat.mtimeMs != null ? dstStat.mtimeMs : dstStat.mtime * 1000;
     switch (job.onExists) {
       case 'overwrite': return { action: 'write', start: 0 };
@@ -273,6 +279,14 @@ class TransferQueue {
         if (dSize < srcSize) return { action: 'write', start: dSize };
         return { action: 'write', start: 0 };
     }
+  }
+
+  // Suivi de l'écriture, conservé dans la file : « opening » juste avant l'ouverture de la destination,
+  // « writing » (signature de la source) dès qu'elle est ouverte et ne contient plus que nos données.
+  markOpening(job) { job.opening = true; }
+  markWriting(job, srcSize, srcMtime) {
+    job.writing = `${srcSize}:${srcMtime}`;
+    this.changed(job, true);
   }
 
   async runFile(job, ctl) {
@@ -297,13 +311,15 @@ class TransferQueue {
     const dirReal = require('path').dirname(real);
     const d = this.decide(job, st.size, st.mtime * 1000, dst, (n) => fs.existsSync(require('path').join(dirReal, n)));
     if (d.action === 'skip') { job.done = job.size; return 'skipped'; }
-    if (d.dst) { job.dst = localfs.virt(d.dst); job.name = rpath.basename(job.dst); real = localfs.real(job.dst); job.onExists = 'resume'; }
+    if (d.dst) { job.dst = localfs.virt(d.dst); job.name = rpath.basename(job.dst); real = localfs.real(job.dst); }
     await fsp.mkdir(dirReal, { recursive: true }).catch((e) => { throw localfs.explainWrite(e, job.dst); });
     const onProg = this.progress(job);
     job.done = d.start;
     this.changed(job);
 
-    await fastio.download(ch, job.src, real, { start: d.start, size: st.size, onProgress: onProg })
+    this.markOpening(job);
+    const onOpen = () => this.markWriting(job, st.size, st.mtime * 1000);
+    await fastio.download(ch, job.src, real, { start: d.start, size: st.size, onProgress: onProg, onOpen })
       .catch((e) => { ctl.check(); throw e.syscall ? localfs.explainWrite(e, job.dst) : sftpErr(e, job.src); });
     ctl.check();
     const mt = new Date(st.mtime * 1000);
@@ -327,7 +343,7 @@ class TransferQueue {
     }
     const d = this.decide(job, st.size, st.mtimeMs, dst, (n) => names.has(n));
     if (d.action === 'skip') { job.done = job.size; return 'skipped'; }
-    if (d.dst) { job.dst = d.dst; job.name = rpath.basename(d.dst); job.onExists = 'resume'; }
+    if (d.dst) { job.dst = d.dst; job.name = rpath.basename(d.dst); }
     // Les écritures distantes sont parallèles : on recule d'une fenêtre pour combler d'éventuels trous.
     if (d.start > 0) d.start = Math.max(0, d.start - fastio.WINDOW);
     const conn = this.sftp.get(job.siteId);
@@ -336,7 +352,9 @@ class TransferQueue {
     job.done = d.start;
     this.changed(job);
 
-    await fastio.upload(ch, real, job.dst, { start: d.start, size: st.size, onProgress: onProg })
+    this.markOpening(job);
+    const onOpen = () => this.markWriting(job, st.size, st.mtimeMs);
+    await fastio.upload(ch, real, job.dst, { start: d.start, size: st.size, onProgress: onProg, onOpen })
       .catch((e) => { ctl.check(); throw sftpErr(e, job.dst); });
     ctl.check();
     const t = Math.floor(st.mtimeMs / 1000);
