@@ -1,4 +1,5 @@
-# Publie l'image sur GitHub Container Registry (ghcr.io/<vous>/sftpad) à chaque push sur main ou tag v*.
+# Publie l'image sur GitHub Container Registry (ghcr.io/<vous>/sftpad) à chaque push sur main ou tag v*,
+# et en copie sur Docker Hub si le secret DOCKERHUB_TOKEN existe (Community Apps y lit la date « Last Update »).
 name: Image Docker
 on:
   push:
@@ -13,6 +14,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      DOCKERHUB: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -22,6 +25,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Un jeton expiré ou refusé donne un avertissement, sans bloquer la publication sur ghcr.io.
+      - id: hub
+        if: env.DOCKERHUB == 'true'
+        continue-on-error: true
+        uses: docker/login-action@v4
+        with:
+          username: yogui26
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - id: ver
         run: |
           v=$(node -p "require('./package.json').version")
@@ -30,7 +41,9 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/yogui26/sftpad
+          images: |
+            ghcr.io/yogui26/sftpad
+            name=docker.io/yogui26/sftpad,enable=${{ steps.hub.outcome == 'success' }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=${{ steps.ver.outputs.version }},enable=${{ github.ref == 'refs/heads/main' }}
